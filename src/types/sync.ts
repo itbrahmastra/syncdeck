@@ -9,6 +9,8 @@ export interface SourceFolder {
   label: string;
   path: string;
   enabled: boolean;
+  /** Create a .zip archive locally and copy only that archive instead of individual files. */
+  zipBeforeSync?: boolean;
   /** Optional custom destination path keyed by destination id. */
   destinationOverrides?: Record<string, string>;
 }
@@ -39,6 +41,9 @@ export interface RsyncOptions {
   checksum: boolean; // --checksum
   preserveSymlinks: boolean; // --links
   humanReadable: boolean; // --human-readable
+  wholeFile: boolean; // -W / --whole-file
+  inplace: boolean; // --inplace
+  modifyWindow1: boolean; // --modify-window=1
 }
 
 export interface SyncConfig {
@@ -57,6 +62,7 @@ export interface ResolvedJob {
   destinationLabel: string;
   destinationPath: string;
   isOverride: boolean;
+  zipBeforeSync?: boolean;
 }
 
 export interface JobProgress {
@@ -68,6 +74,7 @@ export interface JobProgress {
   speedBytesPerSec: number;
   etaSeconds: number | null;
   currentFile: string;
+  statusText?: string;
   filesCopied: number;
   filesSkipped: number;
   errorMessage?: string;

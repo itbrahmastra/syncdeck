@@ -407,6 +407,19 @@ export function FoldersView({
                       </button>
                     </div>
                     <div className="flex shrink-0 items-center justify-between gap-3 text-xs sm:justify-end">
+                      <label
+                        className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs text-slate-600 transition-colors hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900"
+                        title="Create a .zip archive locally and copy only the zip file"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(src.zipBeforeSync)}
+                          disabled={isRunning}
+                          onChange={(e) => updateSource(src.id, { zipBeforeSync: e.target.checked })}
+                          className="h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span>Zip only</span>
+                      </label>
                       <button
                         type="button"
                         onClick={() => setExpandedSourceId(isExpanded ? null : src.id)}
@@ -430,7 +443,17 @@ export function FoldersView({
                     </div>
                   </div>
 
-                  <div className="mt-1.5 pl-7 text-[11px]">{renderHostStatus(src.path)}</div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-7 text-[11px]">
+                    {renderHostStatus(src.path)}
+                    {src.zipBeforeSync && src.path.trim() && (() => {
+                      const name = src.path.trim().replace(/\/+$/, '').split('/').filter(Boolean).pop() || 'archive';
+                      return (
+                        <span className="font-mono text-slate-500 dark:text-slate-400">
+                          Copies to {name}/{name}.zip (uses exclude patterns)
+                        </span>
+                      );
+                    })()}
+                  </div>
 
                   {isExpanded && config.destinations.length > 0 && (
                     <div className="mt-3 ml-7 flex flex-col gap-2 border-t border-slate-100 pt-3 dark:border-slate-800/80">

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, Download, Plus, RefreshCw, X } from 'lucide-react';
 import type { ExcludeRule, RsyncOptions, SyncConfig, SystemEnvInfo } from '../types/sync';
-import { makeId } from '../lib/defaults';
+import { COMMON_DEV_EXCLUDES, makeId } from '../lib/defaults';
 import { generateBashScript } from '../lib/scriptGenerator';
 
 interface ScriptOptionsViewProps {
@@ -14,16 +14,64 @@ interface ScriptOptionsViewProps {
   onOpenRsyncCheck: () => void;
 }
 
+const SPEED_PRESETS: Array<{
+  id: string;
+  label: string;
+  hint: string;
+  patch: Partial<RsyncOptions>;
+}> = [
+  {
+    id: 'fast-local',
+    label: 'Fast Local / SAN',
+    hint: 'No compression, whole-file copy, 1s timestamp tolerance',
+    patch: {
+      compress: false,
+      wholeFile: true,
+      inplace: false,
+      updateOnly: true,
+      modifyWindow1: true,
+    },
+  },
+  {
+    id: 'wan',
+    label: 'Slow Network / WAN',
+    hint: 'Compression and delta transfer for lower bandwidth links',
+    patch: {
+      compress: true,
+      wholeFile: false,
+      inplace: false,
+      updateOnly: true,
+      modifyWindow1: false,
+    },
+  },
+  {
+    id: 'original',
+    label: 'Original Flags',
+    hint: 'Classic -azv with --update and --ignore-errors',
+    patch: {
+      compress: true,
+      wholeFile: false,
+      inplace: false,
+      updateOnly: true,
+      modifyWindow1: false,
+      ignoreErrors: true,
+    },
+  },
+];
+
 const OPTION_ITEMS: Array<{ key: keyof RsyncOptions; flag: string; title: string; desc: string }> = [
   { key: 'archive', flag: '-a', title: 'Archive mode', desc: 'Preserve permissions, timestamps, and subdirectories.' },
-  { key: 'compress', flag: '-z', title: 'Compress data', desc: 'Compress file data during transfer.' },
+  { key: 'wholeFile', flag: '--whole-file', title: 'Whole-file copy', desc: 'Skip delta checks; much faster on local SSDs, USB, and LAN/SAN drives.' },
+  { key: 'compress', flag: '-z', title: 'Compress data', desc: 'Useful on slow WAN links; slows down local or SAN/NAS transfers.' },
+  { key: 'inplace', flag: '--inplace', title: 'In-place writes', desc: 'Overwrite destination files directly instead of temp files + rename.' },
+  { key: 'modifyWindow1', flag: '--modify-window=1', title: '1s timestamp window', desc: 'Avoid re-copying unchanged files when SMB/exFAT timestamps drift.' },
   { key: 'verbose', flag: '-v', title: 'Verbose file list', desc: 'Print each copied file path for live monitoring.' },
   { key: 'updateOnly', flag: '--update', title: 'Update only', desc: 'Skip files that are newer on the destination.' },
   { key: 'ignoreErrors', flag: '--ignore-errors', title: 'Ignore I/O errors', desc: 'Continue processing remaining files if errors occur.' },
   { key: 'progress2', flag: '--info=progress2', title: 'Overall progress2', desc: 'Report combined speed and ETA across transfer.' },
   { key: 'dryRun', flag: '--dry-run', title: 'Dry run', desc: 'Show what would be copied without modifying files.' },
   { key: 'deleteExtraneous', flag: '--delete', title: 'Delete extraneous', desc: 'Remove destination files missing from source.' },
-  { key: 'checksum', flag: '--checksum', title: 'Checksum compare', desc: 'Skip based on checksum instead of time and size.' },
+  { key: 'checksum', flag: '--checksum', title: 'Checksum compare', desc: 'Skip based on checksum instead of time and size (slower).' },
   { key: 'humanReadable', flag: '--human-readable', title: 'Human-readable sizes', desc: 'Output sizes in KB/MB/GB format in terminal.' },
 ];
 
@@ -65,6 +113,28 @@ export function ScriptOptionsView({
     ]);
     setNewPattern('');
   };
+
+  const missingDevExcludes = useMemo(() => {
+    const existing = new Set(config.excludes.map((ex) => ex.pattern.trim()));
+    return COMMON_DEV_EXCLUDES.filter((pattern) => !existing.has(pattern));
+  }, [config.excludes]);
+
+  const handleAddDevExcludes = () => {
+    if (missingDevExcludes.length === 0) return;
+    onUpdateExcludes([
+      ...config.excludes,
+      ...missingDevExcludes.map((pattern) => ({
+        id: makeId('exc'),
+        pattern,
+        enabled: true,
+      })),
+    ]);
+  };
+
+  const isPresetActive = (presetPatch: Partial<RsyncOptions>) =>
+    Object.entries(presetPatch).every(
+      ([key, value]) => config.options[key as keyof RsyncOptions] === value,
+    );
 
   return (
     <div className="flex flex-col gap-6">
@@ -109,7 +179,35 @@ export function ScriptOptionsView({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Rsync Flags */}
         <section className="rounded-lg border border-slate-200 bg-white p-5 lg:col-span-7 dark:border-slate-800 dark:bg-slate-950">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Rsync Flags</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Rsync Flags</h3>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">Speed Presets</span>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {SPEED_PRESETS.map((preset) => {
+              const active = isPresetActive(preset.patch);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => onUpdateOptions(preset.patch)}
+                  className={`flex flex-col items-start rounded-md border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
+                    active
+                      ? 'border-blue-600 bg-blue-50/70 text-blue-900 dark:border-blue-500 dark:bg-blue-950/35 dark:text-blue-100'
+                      : 'border-slate-200 bg-slate-50/60 text-slate-800 hover:bg-slate-100/80 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-200 dark:hover:bg-slate-900'
+                  }`}
+                >
+                  <span className="whitespace-nowrap text-xs font-medium">{preset.label}</span>
+                  <span className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                    {preset.hint}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800/80">
             {OPTION_ITEMS.map((item) => (
               <label
@@ -141,12 +239,27 @@ export function ScriptOptionsView({
 
         {/* Exclude Patterns */}
         <section className="flex flex-col rounded-lg border border-slate-200 bg-white p-5 lg:col-span-5 dark:border-slate-800 dark:bg-slate-950">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Exclude Patterns
-          </h3>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Applied to both local rsync and browser folder sync.
-          </p>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Exclude Patterns
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Applied to local rsync, zip-only archives, and browser sync.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isRunning || missingDevExcludes.length === 0}
+              onClick={handleAddDevExcludes}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Plus className="h-3 w-3" />
+              {missingDevExcludes.length > 0
+                ? `Add Dev Excludes (${missingDevExcludes.length})`
+                : 'Dev Excludes Added'}
+            </button>
+          </div>
 
           <form onSubmit={handleAddExclude} className="mt-4 flex items-center gap-2">
             <input

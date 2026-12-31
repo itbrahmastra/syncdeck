@@ -16,6 +16,7 @@ const ALLOWED_RSYNC_FLAGS = new Set([
   '-a',
   '-z',
   '-v',
+  '-W',
   '--update',
   '--ignore-errors',
   '--info=progress2',
@@ -25,6 +26,9 @@ const ALLOWED_RSYNC_FLAGS = new Set([
   '--checksum',
   '--links',
   '--human-readable',
+  '--whole-file',
+  '--inplace',
+  '--modify-window=1',
 ]);
 
 const BLOCKED_DELETE_TARGETS = new Set([
@@ -55,6 +59,10 @@ interface SyncJobPayload {
   sourcePath: string;
   destinationLabel: string;
   destinationPath: string;
+  /** Internal flag: true when user supplied a trailing slash or basename matches destination. */
+  copyContents?: boolean;
+  /** When true, zip source folder locally and copy only the single .zip archive. */
+  zipBeforeSync?: boolean;
 }
 
 interface SyncRequestBody {
@@ -78,6 +86,73 @@ function isSafePathString(raw: unknown): raw is string {
     raw.length <= 4096 &&
     !raw.includes('\0')
   );
+}
+
+/**
+ * In rsync, omitting the trailing slash on the source copies the directory itself inside
+ * the destination (creating /dest/Folder/Folder when names match). Preserve any explicit
+ * trailing slash, and also copy contents when source and destination share the same folder name.
+ */
+function shouldCopySourceContents(rawSourcePath: string, resolvedSrc: string, resolvedDst: string): boolean {
+  const trimmedSrc = rawSourcePath.trim();
+  if (trimmedSrc.length > 1 && trimmedSrc.endsWith('/')) {
+    return true;
+  }
+  const srcBase = path.basename(resolvedSrc);
+  const dstBase = path.basename(resolvedDst);
+  return Boolean(srcBase && dstBase && srcBase === dstBase);
+}
+
+function normalizeZipExcludePattern(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:\*\*\/|\/)+/, '')
+    .replace(/(?:\/\*\*|\/)+$/, '');
+}
+
+function buildZipExcludeArgs(folderName: string, excludes: string[]): string[] {
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    if (!seen.has(p)) {
+      seen.add(p);
+      patterns.push(p);
+    }
+  };
+  for (const raw of excludes) {
+    const pattern = normalizeZipExcludePattern(raw);
+    if (!pattern) continue;
+    add(`${folderName}/${pattern}`);
+    add(`${folderName}/${pattern}/`);
+    add(`${folderName}/${pattern}/*`);
+    add(`*/${pattern}`);
+    add(`*/${pattern}/`);
+    add(`*/${pattern}/*`);
+  }
+  return patterns.length > 0 ? ['-x', ...patterns] : [];
+}
+
+function resolveZipDestArg(resolvedSrc: string, resolvedDst: string): string {
+  if (resolvedDst.toLowerCase().endsWith('.zip')) {
+    return resolvedDst;
+  }
+  const folderName = path.basename(resolvedSrc) || 'archive';
+  const dstBase = path.basename(resolvedDst);
+  const targetDir = dstBase === folderName ? resolvedDst : path.join(resolvedDst, folderName);
+  return targetDir === '/' ? '/' : `${targetDir}/`;
+}
+
+function formatArchiveBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = bytes / 1024;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i += 1;
+  }
+  return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[i]}`;
 }
 
 function isSafeExclude(raw: unknown): raw is string {
@@ -299,18 +374,23 @@ function parseSpeedToBytes(numStr: string, unitStr: string): number {
   const mult: Record<string, number> = {
     B: 1,
     KB: 1024,
+    KIB: 1024,
     K: 1024,
     MB: 1024 ** 2,
+    MIB: 1024 ** 2,
     M: 1024 ** 2,
     GB: 1024 ** 3,
+    GIB: 1024 ** 3,
     G: 1024 ** 3,
     TB: 1024 ** 4,
+    TIB: 1024 ** 4,
     T: 1024 ** 4,
   };
   return num * (mult[u] || 1);
 }
 
-function parseEtaToSeconds(etaStr: string): number | null {
+function parseEtaToSeconds(etaStr: string | undefined): number | null {
+  if (!etaStr || etaStr.includes('?')) return null;
   const parts = etaStr.split(':').map((p) => parseInt(p, 10));
   if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
     return parts[0] * 3600 + parts[1] * 60 + parts[2];
@@ -321,32 +401,69 @@ function parseEtaToSeconds(etaStr: string): number | null {
   return null;
 }
 
-function parseProgress2Line(line: string): {
+interface ParsedProgress {
   bytesTransferred: number;
   percent: number;
   speedBytesPerSec: number;
   etaSeconds: number | null;
-} | null {
-  // Example: "  1,234,567  42%  118.42MB/s    0:00:12" or "12.4M  65%   45.20MB/s    0:00:08 (xfr#3, to-chk=12/40)"
+  xfr: number | null;
+  remaining: number | null;
+  total: number | null;
+  isIncremental: boolean;
+}
+
+function parseProgress2Line(line: string): ParsedProgress | null {
+  // Matches rsync --info=progress2 and --progress lines, including unknown ETA (??:??:??),
+  // binary units (KiB/MiB/GiB), and trailing (xfr#0, ir-chk=1032/4338) / (xfer#1, to-check=5/10).
   const match = line.match(
-    /^\s*([\d,.]+[KMGT]?B?)\s+(\d{1,3})%\s+([\d,.]+)([KMGT]?B?)\/s\s+(\d+:\d{2}(?::\d{2})?)/i,
+    /^\s*([\d,.]+\s*[KMGT]?i?B?)\s+(\d{1,3})%\s+([\d,.]+)\s*([KMGT]?i?B?)\/s(?:\s+(\d+:\d{2}(?::\d{2})?|\?{1,2}:\?{2}(?::\?{2})?))?(.*)$/i,
   );
   if (!match) return null;
-  const bytesRaw = match[1];
-  const bytesUnitMatch = bytesRaw.match(/^([\d,.]+)([KMGT]?B?)?$/i);
+
+  const bytesRaw = match[1].replace(/\s+/g, '');
+  const bytesUnitMatch = bytesRaw.match(/^([\d,.]+)([KMGT]?i?B?)?$/i);
   const bytesTransferred = bytesUnitMatch
     ? parseSpeedToBytes(bytesUnitMatch[1], bytesUnitMatch[2] || 'B')
     : 0;
   const percent = Math.min(100, Math.max(0, parseInt(match[2], 10)));
   const speedBytesPerSec = parseSpeedToBytes(match[3], match[4] || 'B');
   const etaSeconds = parseEtaToSeconds(match[5]);
-  return { bytesTransferred, percent, speedBytesPerSec, etaSeconds };
+
+  const tail = match[6] || '';
+  const chkMatch = tail.match(/xfe?r#(\d+),\s*(ir-chk|to-chk|to-check)=(\d+)\/(\d+)/i);
+  const xfr = chkMatch ? parseInt(chkMatch[1], 10) : null;
+  const isIncremental = chkMatch ? chkMatch[2].toLowerCase() === 'ir-chk' : false;
+  const remaining = chkMatch ? parseInt(chkMatch[3], 10) : null;
+  const total = chkMatch ? parseInt(chkMatch[4], 10) : null;
+
+  return {
+    bytesTransferred,
+    percent,
+    speedBytesPerSec,
+    etaSeconds,
+    xfr,
+    remaining,
+    total,
+    isIncremental,
+  };
+}
+
+function looksLikeRsyncProgressLine(line: string): boolean {
+  if (/^\s*[\d,.]+\s*[KMGT]?i?B?\s+\d{1,3}%\s+[\d,.]+\s*[KMGT]?i?B?\/s\b/i.test(line)) {
+    return true;
+  }
+  if (/\(xfe?r#\d+,\s*(?:ir-chk|to-chk|to-check)=\d+\/\d+\)/i.test(line)) {
+    return true;
+  }
+  return false;
 }
 
 function isIgnoredRsyncVerboseLine(line: string): boolean {
   const t = line.trim();
   if (!t) return true;
+  if (looksLikeRsyncProgressLine(t)) return true;
   if (t.startsWith('sending incremental file list')) return true;
+  if (t.startsWith('sending file list')) return true;
   if (t.startsWith('building file list')) return true;
   if (t.startsWith('sent ') && t.includes('bytes/sec')) return true;
   if (t.startsWith('total size is ')) return true;
@@ -571,6 +688,7 @@ function registerApiRoutes(app: express.Express) {
       }
       const resolvedSrc = path.resolve(j.sourcePath.trim());
       const resolvedDst = path.resolve(j.destinationPath.trim());
+      const copyContents = shouldCopySourceContents(j.sourcePath, resolvedSrc, resolvedDst);
       if (hasDelete && BLOCKED_DELETE_TARGETS.has(resolvedDst)) {
         res.status(400).json({ error: `Refusing to run --delete targeting system directory ${resolvedDst}.` });
         return;
@@ -582,6 +700,8 @@ function registerApiRoutes(app: express.Express) {
         destinationLabel:
           typeof j.destinationLabel === 'string' ? j.destinationLabel.slice(0, 80) : path.basename(resolvedDst),
         destinationPath: resolvedDst,
+        copyContents,
+        zipBeforeSync: Boolean(j.zipBeforeSync),
       });
     }
 
@@ -615,6 +735,9 @@ function registerApiRoutes(app: express.Express) {
 
     let completed = 0;
     let failed = 0;
+    const isDryRun = safeFlags.includes('--dry-run');
+    const zipCache = new Map<string, string>();
+    let zipTempRoot: string | null = null;
 
     try {
       for (const job of jobs) {
@@ -639,13 +762,157 @@ function registerApiRoutes(app: express.Express) {
           continue;
         }
 
-        sendSse(res, 'job_start', { jobId: job.id, sourcePath: job.sourcePath, destinationPath: job.destinationPath });
+        let rsyncSourceArg =
+          job.copyContents && job.sourcePath !== '/' && !job.sourcePath.endsWith('/')
+            ? `${job.sourcePath}/`
+            : job.sourcePath;
+        let jobFlags = safeFlags;
+        let jobExcludes = safeExcludes;
+
+        if (job.zipBeforeSync) {
+          const folderName = path.basename(job.sourcePath) || 'archive';
+          const safeZipName = `${folderName.replace(/[\0/]/g, '_')}.zip`;
+          const jobLabel = `${job.sourceLabel} -> ${job.destinationLabel}`;
+          const zipDestArg = resolveZipDestArg(job.sourcePath, job.destinationPath);
+
+          if (isDryRun) {
+            sendSse(res, 'job_start', { jobId: job.id, sourcePath: job.sourcePath, destinationPath: zipDestArg });
+            sendSse(res, 'log', {
+              level: 'info',
+              jobLabel,
+              message: `[dry-run] Would zip ${job.sourcePath} as ${safeZipName} and copy to ${zipDestArg}`,
+            });
+            completed += 1;
+            sendSse(res, 'job_end', { jobId: job.id, status: 'completed', percent: 100 });
+            continue;
+          }
+
+          sendSse(res, 'job_start', { jobId: job.id, sourcePath: job.sourcePath, destinationPath: zipDestArg });
+
+          let cachedZip = zipCache.get(job.sourcePath);
+          if (!cachedZip) {
+            if (!zipTempRoot) {
+              zipTempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'syncdeck-zip-'));
+              try {
+                fs.chmodSync(zipTempRoot, 0o700);
+              } catch {
+                // Ignore on non-POSIX filesystems
+              }
+            }
+            const jobTempDir = path.join(zipTempRoot, `src-${zipCache.size + 1}`);
+            fs.mkdirSync(jobTempDir, { recursive: true, mode: 0o700 });
+            const archivePath = path.join(jobTempDir, safeZipName);
+            const parentDir = path.dirname(job.sourcePath);
+            const zipArgs = [
+              '-r',
+              '-y',
+              '-q',
+              archivePath,
+              folderName,
+              ...buildZipExcludeArgs(folderName, safeExcludes),
+            ];
+
+            sendSse(res, 'progress', {
+              jobId: job.id,
+              bytesTransferred: 0,
+              percent: 0,
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              currentFile: '',
+              statusText: `Zipping ${folderName} -> ${safeZipName}...`,
+              filesCopied: 0,
+            });
+            sendSse(res, 'log', {
+              level: 'info',
+              jobLabel,
+              message: `Creating archive ${safeZipName}${safeExcludes.length > 0 ? ` (excluding: ${safeExcludes.join(', ')})` : ''}...`,
+            });
+
+            const zipStartAt = Date.now();
+            const zipExitCode = await new Promise<number | null>((resolve) => {
+              const zipChild = spawn('zip', zipArgs, { cwd: parentDir, shell: false });
+              runState.child = zipChild;
+              let zipErrBuf = '';
+
+              zipChild.stderr.on('data', (chunk: Buffer) => {
+                zipErrBuf += chunk.toString('utf8');
+                const parts = zipErrBuf.split(/[\r\n]+/);
+                zipErrBuf = parts.pop() || '';
+                for (const part of parts) {
+                  const t = part.trim();
+                  if (t) {
+                    sendSse(res, 'log', { level: 'warn', jobLabel, message: t });
+                  }
+                }
+              });
+
+              zipChild.on('error', (err) => {
+                sendSse(res, 'log', {
+                  level: 'error',
+                  jobLabel,
+                  message: `Could not run zip: ${err.message}`,
+                });
+                resolve(1);
+              });
+
+              zipChild.on('close', (code) => {
+                if (zipErrBuf.trim()) {
+                  sendSse(res, 'log', { level: 'warn', jobLabel, message: zipErrBuf.trim() });
+                }
+                runState.child = null;
+                resolve(code);
+              });
+            });
+
+            if (runState.cancelled) {
+              sendSse(res, 'job_end', { jobId: job.id, status: 'cancelled' });
+              continue;
+            }
+            if (zipExitCode !== 0 || !fs.existsSync(archivePath)) {
+              failed += 1;
+              sendSse(res, 'job_end', {
+                jobId: job.id,
+                status: 'error',
+                errorMessage: `zip exited with code ${zipExitCode ?? 'unknown'}`,
+              });
+              continue;
+            }
+
+            const zipSize = fs.statSync(archivePath).size;
+            const zipSec = ((Date.now() - zipStartAt) / 1000).toFixed(1);
+            sendSse(res, 'log', {
+              level: 'info',
+              jobLabel,
+              message: `Archive ready: ${safeZipName} (${formatArchiveBytes(zipSize)} in ${zipSec}s). Copying to ${zipDestArg}...`,
+            });
+            cachedZip = archivePath;
+            zipCache.set(job.sourcePath, cachedZip);
+          }
+
+          if (!zipDestArg.toLowerCase().endsWith('.zip')) {
+            try {
+              fs.mkdirSync(zipDestArg, { recursive: true });
+            } catch {
+              // Let rsync report any permission or mount error
+            }
+          }
+
+          rsyncSourceArg = cachedZip;
+          jobFlags = safeFlags.filter((f) => f !== '--delete');
+          jobExcludes = [];
+        } else {
+          sendSse(res, 'job_start', { jobId: job.id, sourcePath: rsyncSourceArg, destinationPath: job.destinationPath });
+        }
+
+        const rsyncDestArg = job.zipBeforeSync
+          ? resolveZipDestArg(job.sourcePath, job.destinationPath)
+          : job.destinationPath;
 
         const args = [
-          ...safeFlags,
-          ...safeExcludes.map((pattern) => `--exclude=${pattern}`),
-          job.sourcePath,
-          job.destinationPath,
+          ...jobFlags,
+          ...jobExcludes.map((pattern) => `--exclude=${pattern}`),
+          rsyncSourceArg,
+          rsyncDestArg,
         ];
 
         const exitCode = await new Promise<number | null>((resolve) => {
@@ -659,6 +926,48 @@ function registerApiRoutes(app: express.Express) {
           let lastPercent = 0;
           let lastSpeed = 0;
           let lastEta: number | null = null;
+          let lastStatusText = '';
+          let lastProgressEmitAt = 0;
+          let lastFileEmitAt = 0;
+          let dirtyProgress = false;
+          let dirtyFile = false;
+          const SSE_THROTTLE_MS = 90;
+
+          const emitProgress = (force = false) => {
+            const now = Date.now();
+            if (!force && now - lastProgressEmitAt < SSE_THROTTLE_MS) {
+              dirtyProgress = true;
+              return;
+            }
+            lastProgressEmitAt = now;
+            dirtyProgress = false;
+            sendSse(res, 'progress', {
+              jobId: job.id,
+              bytesTransferred: lastBytes,
+              percent: lastPercent,
+              speedBytesPerSec: lastSpeed,
+              etaSeconds: lastEta,
+              currentFile: lastFile,
+              statusText: lastStatusText,
+              filesCopied,
+            });
+          };
+
+          const emitFile = (force = false) => {
+            if (!lastFile) return;
+            const now = Date.now();
+            if (!force && now - lastFileEmitAt < SSE_THROTTLE_MS) {
+              dirtyFile = true;
+              return;
+            }
+            lastFileEmitAt = now;
+            dirtyFile = false;
+            sendSse(res, 'file', {
+              jobId: job.id,
+              file: lastFile,
+              filesCopied,
+            });
+          };
 
           const handleStdoutLine = (rawLine: string) => {
             const line = rawLine.trim();
@@ -670,15 +979,17 @@ function registerApiRoutes(app: express.Express) {
               lastPercent = prog.percent;
               lastSpeed = prog.speedBytesPerSec;
               lastEta = prog.etaSeconds;
-              sendSse(res, 'progress', {
-                jobId: job.id,
-                bytesTransferred: lastBytes,
-                percent: lastPercent,
-                speedBytesPerSec: lastSpeed,
-                etaSeconds: lastEta,
-                currentFile: lastFile,
-                filesCopied,
-              });
+              if (prog.xfr !== null && prog.xfr > filesCopied) {
+                filesCopied = prog.xfr;
+              }
+              if (prog.remaining !== null && prog.total !== null) {
+                const checked = Math.max(0, prog.total - prog.remaining);
+                lastStatusText =
+                  prog.xfr === 0 || (prog.isIncremental && prog.bytesTransferred === 0)
+                    ? `Checking files (${checked.toLocaleString()} / ${prog.total.toLocaleString()})...`
+                    : '';
+              }
+              emitProgress(false);
               return;
             }
 
@@ -687,14 +998,11 @@ function registerApiRoutes(app: express.Express) {
             // Treat non-progress verbose lines as file paths being copied
             if (!line.startsWith('rsync:') && !line.startsWith('receiving ')) {
               lastFile = line;
+              lastStatusText = '';
               if (!line.endsWith('/')) {
                 filesCopied += 1;
               }
-              sendSse(res, 'file', {
-                jobId: job.id,
-                file: line,
-                filesCopied,
-              });
+              emitFile(false);
             }
           };
 
@@ -734,6 +1042,8 @@ function registerApiRoutes(app: express.Express) {
 
           child.on('close', (code) => {
             if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
+            if (dirtyFile) emitFile(true);
+            if (dirtyProgress || lastBytes > 0) emitProgress(true);
             runState.child = null;
             resolve(code);
           });
@@ -761,6 +1071,13 @@ function registerApiRoutes(app: express.Express) {
       });
     } finally {
       res.off('close', onClose);
+      if (zipTempRoot) {
+        try {
+          fs.rmSync(zipTempRoot, { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
       if (activeRun === runState) {
         activeRun = null;
       }

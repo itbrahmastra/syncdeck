@@ -6,6 +6,7 @@ import {
   FolderOpen,
   FolderSync,
   HardDrive,
+  RotateCcw,
   Square,
   Trash2,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ interface MonitorViewProps {
   onToggleSource: (sourceId: string) => void;
   onToggleDestination: (destId: string) => void;
   onOpenRsyncCheck: () => void;
+  onResetProgress: () => void;
   runElapsedSec: number;
 }
 
@@ -95,6 +97,7 @@ export function MonitorView({
   onToggleSource,
   onToggleDestination,
   onOpenRsyncCheck,
+  onResetProgress,
   runElapsedSec,
 }: MonitorViewProps) {
   const [logFilter, setLogFilter] = useState<'all' | 'file' | 'issue'>('all');
@@ -109,6 +112,7 @@ export function MonitorView({
         speedBytesPerSec: bp?.speedBytesPerSec ?? 0,
         etaSeconds: bp?.etaSeconds ?? null,
         currentFile: bp?.currentFile ?? '',
+        statusText: bp?.statusText ?? '',
         filesCopied: bp?.filesCopied ?? 0,
         filesSkipped: bp?.filesSkipped ?? 0,
         activeJobLabel:
@@ -130,6 +134,7 @@ export function MonitorView({
         speedBytesPerSec: 0,
         etaSeconds: null,
         currentFile: '',
+        statusText: '',
         filesCopied: 0,
         filesSkipped: 0,
         activeJobLabel: 'No active pairs',
@@ -184,6 +189,7 @@ export function MonitorView({
       speedBytesPerSec: runningProg?.speedBytesPerSec ?? 0,
       etaSeconds: runningProg?.etaSeconds ?? null,
       currentFile: runningProg?.currentFile ?? '',
+      statusText: runningProg?.statusText ?? '',
       filesCopied,
       filesSkipped,
       activeJobLabel: activeLabel,
@@ -212,6 +218,7 @@ export function MonitorView({
   }, [logs, logFilter]);
 
   const browserPickerSupported = supportsDirectoryPicker();
+  const hasProgressState = Object.keys(jobProgress).length > 0 || speedSamples.length > 0;
 
   return (
     <div className="flex flex-col gap-6">
@@ -434,14 +441,26 @@ export function MonitorView({
                     Stop
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={onDownloadScript}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Export .sh
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={!hasProgressState}
+                      onClick={onResetProgress}
+                      title={hasProgressState ? 'Reset progress back to 0%' : 'Progress is already reset'}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDownloadScript}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Export .sh
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -472,9 +491,9 @@ export function MonitorView({
               <span className="text-xs text-slate-500 dark:text-slate-400">Current file</span>
               <div
                 className="truncate rounded-md border border-slate-200 bg-slate-50/80 px-3 py-2 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-200"
-                title={summary.currentFile || 'Waiting for transfer to start'}
+                title={summary.currentFile || summary.statusText || 'Waiting for transfer to start'}
               >
-                {summary.currentFile || (isRunning ? 'Scanning files...' : 'Waiting for transfer to start')}
+                {summary.currentFile || summary.statusText || (isRunning ? 'Scanning files...' : 'Waiting for transfer to start')}
               </div>
             </div>
           </div>
@@ -629,6 +648,11 @@ export function MonitorView({
                         <td className="px-5 py-3">
                           <div className="font-medium text-slate-900 dark:text-slate-100">
                             {job.sourceLabel} <span className="text-slate-400">→</span> {job.destinationLabel}
+                            {job.zipBeforeSync && (
+                              <span className="ml-2 font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                                (.zip)
+                              </span>
+                            )}
                           </div>
                           <div
                             className="mt-0.5 max-w-[320px] truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"

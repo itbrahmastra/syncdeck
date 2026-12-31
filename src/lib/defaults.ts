@@ -11,7 +11,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   ],
   options: {
     archive: true,
-    compress: true,
+    compress: false,
     verbose: true,
     updateOnly: true,
     ignoreErrors: true,
@@ -21,13 +21,28 @@ export const DEFAULT_CONFIG: SyncConfig = {
     checksum: false,
     preserveSymlinks: false,
     humanReadable: false,
+    wholeFile: true,
+    inplace: false,
+    modifyWindow1: false,
   },
 };
+
+export const COMMON_DEV_EXCLUDES = [
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  '.cache',
+  '*.pyc',
+  'target',
+  'Thumbs.db',
+] as const;
 
 export const RSYNC_FLAG_ALLOWLIST = [
   '-a',
   '-z',
   '-v',
+  '-W',
   '-azv',
   '--update',
   '--ignore-errors',
@@ -38,6 +53,9 @@ export const RSYNC_FLAG_ALLOWLIST = [
   '--checksum',
   '--links',
   '--human-readable',
+  '--whole-file',
+  '--inplace',
+  '--modify-window=1',
 ] as const;
 
 export function buildRsyncFlagArgs(options: RsyncOptions, forceProgress2 = true): string[] {
@@ -45,6 +63,9 @@ export function buildRsyncFlagArgs(options: RsyncOptions, forceProgress2 = true)
   if (options.archive) args.push('-a');
   if (options.compress) args.push('-z');
   if (options.verbose) args.push('-v');
+  if (options.wholeFile) args.push('--whole-file');
+  if (options.inplace) args.push('--inplace');
+  if (options.modifyWindow1) args.push('--modify-window=1');
   if (options.updateOnly) args.push('--update');
   if (options.ignoreErrors) args.push('--ignore-errors');
   if (options.deleteExtraneous) args.push('--delete');
@@ -78,6 +99,7 @@ export function resolveActiveJobs(config: SyncConfig): ResolvedJob[] {
         destinationLabel: dest.label.trim() || dest.path.split('/').filter(Boolean).pop() || 'Destination',
         destinationPath,
         isOverride: Boolean(override),
+        zipBeforeSync: Boolean(src.zipBeforeSync),
       });
     }
   }

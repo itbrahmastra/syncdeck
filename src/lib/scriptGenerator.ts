@@ -6,6 +6,26 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function getBasename(p: string): string {
+  const parts = p.trim().split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
+/**
+ * Append a trailing slash when the source and destination share the same folder name
+ * so rsync syncs contents into the target instead of creating /dest/Name/Name.
+ */
+function formatRsyncSourcePath(sourcePath: string, destinationPath: string): string {
+  const src = sourcePath.trim();
+  if (!src || src === '/' || src.endsWith('/')) return src;
+  const srcBase = getBasename(src);
+  const dstBase = getBasename(destinationPath);
+  if (srcBase && dstBase && srcBase === dstBase) {
+    return `${src}/`;
+  }
+  return src;
+}
+
 function compactShortFlags(config: SyncConfig): string[] {
   const short: string[] = [];
   if (config.options.archive) short.push('a');
@@ -14,6 +34,9 @@ function compactShortFlags(config: SyncConfig): string[] {
 
   const flags: string[] = [];
   if (short.length > 0) flags.push(`-${short.join('')}`);
+  if (config.options.wholeFile) flags.push('--whole-file');
+  if (config.options.inplace) flags.push('--inplace');
+  if (config.options.modifyWindow1) flags.push('--modify-window=1');
   if (config.options.updateOnly) flags.push('--update');
   if (config.options.ignoreErrors) flags.push('--ignore-errors');
   if (config.options.deleteExtraneous) flags.push('--delete');
@@ -25,21 +48,78 @@ function compactShortFlags(config: SyncConfig): string[] {
   return flags;
 }
 
+function normalizeZipExcludePattern(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:\*\*\/|\/)+/, '')
+    .replace(/(?:\/\*\*|\/)+$/, '');
+}
+
+function buildZipExcludeArgs(folderName: string, excludes: string[]): string[] {
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    if (!seen.has(p)) {
+      seen.add(p);
+      patterns.push(p);
+    }
+  };
+  for (const raw of excludes) {
+    const pattern = normalizeZipExcludePattern(raw);
+    if (!pattern) continue;
+    add(`${folderName}/${pattern}`);
+    add(`${folderName}/${pattern}/`);
+    add(`${folderName}/${pattern}/*`);
+    add(`*/${pattern}`);
+    add(`*/${pattern}/`);
+    add(`*/${pattern}/*`);
+  }
+  return patterns.length > 0 ? ['-x', ...patterns.map((p) => shellQuote(p))] : [];
+}
+
+function resolveZipDest(folderName: string, destinationPath: string): string {
+  const dst = destinationPath.trim().replace(/\/+$/, '') || '/';
+  if (dst.toLowerCase().endsWith('.zip')) return dst;
+  const dstBase = getBasename(dst);
+  const targetDir = dstBase === folderName ? dst : `${dst === '/' ? '' : dst}/${folderName}`;
+  return `${targetDir}/`;
+}
+
 export function generateSingleJobCommand(job: ResolvedJob, config: SyncConfig): string {
   const flags = compactShortFlags(config).join(' ');
   const activeExcludes = config.excludes
     .filter((e) => e.enabled && e.pattern.trim())
-    .map((e) => `--exclude=${shellQuote(e.pattern.trim())}`);
+    .map((e) => e.pattern.trim());
+
+  if (job.zipBeforeSync) {
+    const srcTrimmed = job.sourcePath.trim().replace(/\/+$/, '') || '/';
+    const folderName = getBasename(srcTrimmed) || 'archive';
+    const parentDir = srcTrimmed.slice(0, Math.max(1, srcTrimmed.length - folderName.length)).replace(/\/+$/, '') || '/';
+    const zipName = `${folderName}.zip`;
+    const zipExcludes = buildZipExcludeArgs(folderName, activeExcludes);
+    const rsyncFlags = compactShortFlags(config).filter((f) => f !== '--delete').join(' ');
+    const zipDest = resolveZipDest(folderName, job.destinationPath);
+    return [
+      `tmp_dir="$(mktemp -d)"`,
+      `(cd ${shellQuote(parentDir)} && zip -r -y -q "$tmp_dir"/${shellQuote(zipName)} ${shellQuote(folderName)}${zipExcludes.length > 0 ? ` ${zipExcludes.join(' ')}` : ''})`,
+      ...(zipDest.toLowerCase().endsWith('.zip') ? [] : [`mkdir -p ${shellQuote(zipDest)}`]),
+      `rsync ${rsyncFlags} "$tmp_dir"/${shellQuote(zipName)} ${shellQuote(zipDest)}`,
+      `rm -rf "$tmp_dir"`,
+    ].join('\n');
+  }
+
+  const sourceArg = formatRsyncSourcePath(job.sourcePath, job.destinationPath);
+  const excFlags = activeExcludes.map((p) => `--exclude=${shellQuote(p)}`);
 
   const lines = [
-    `rsync ${flags}${activeExcludes.length > 0 ? ' \\' : ` ${shellQuote(job.sourcePath)} ${shellQuote(job.destinationPath)}`}`,
+    `rsync ${flags}${excFlags.length > 0 ? ' \\' : ` ${shellQuote(sourceArg)} ${shellQuote(job.destinationPath)}`}`,
   ];
 
-  if (activeExcludes.length > 0) {
-    for (const exc of activeExcludes) {
+  if (excFlags.length > 0) {
+    for (const exc of excFlags) {
       lines.push(`  ${exc} \\`);
     }
-    lines.push(`  ${shellQuote(job.sourcePath)} ${shellQuote(job.destinationPath)}`);
+    lines.push(`  ${shellQuote(sourceArg)} ${shellQuote(job.destinationPath)}`);
   }
 
   return lines.join('\n');
@@ -50,6 +130,8 @@ export function generateBashScript(config: SyncConfig): string {
   const jobs = resolveActiveJobs(config);
   const flags = compactShortFlags(config).join(' ');
   const activeExcludes = config.excludes.filter((e) => e.enabled && e.pattern.trim());
+  const rsyncFlagsNoDelete = compactShortFlags(config).filter((f) => f !== '--delete').join(' ');
+  const hasZipJobs = jobs.some((j) => j.zipBeforeSync);
 
   const lines: string[] = [
     '#!/bin/bash',
@@ -67,6 +149,12 @@ export function generateBashScript(config: SyncConfig): string {
     lines.push('# (No destinations enabled)');
   }
 
+  if (hasZipJobs) {
+    lines.push('');
+    lines.push('syncdeck_tmp="$(mktemp -d)"');
+    lines.push('trap \'rm -rf "$syncdeck_tmp"\' EXIT');
+  }
+
   lines.push('');
   lines.push('# Run rsync with progress information and copy only modified files');
 
@@ -81,8 +169,35 @@ export function generateBashScript(config: SyncConfig): string {
 
     for (const job of destJobs) {
       const targetExpr = job.isOverride ? shellQuote(job.destinationPath) : `"$${dest.varName}"`;
+      if (job.zipBeforeSync) {
+        const srcTrimmed = job.sourcePath.trim().replace(/\/+$/, '') || '/';
+        const folderName = getBasename(srcTrimmed) || 'archive';
+        const parentDir = srcTrimmed.slice(0, Math.max(1, srcTrimmed.length - folderName.length)).replace(/\/+$/, '') || '/';
+        const zipName = `${folderName}.zip`;
+        const zipExcludes = buildZipExcludeArgs(folderName, activeExcludes.map((e) => e.pattern));
+        lines.push('');
+        lines.push(`# Zip and copy only ${zipName}`);
+        lines.push(`zip_file="$syncdeck_tmp"/${shellQuote(zipName)}`);
+        lines.push(`if [ ! -f "$zip_file" ]; then`);
+        lines.push(`  (cd ${shellQuote(parentDir)} && zip -r -y -q "$zip_file" ${shellQuote(folderName)}${zipExcludes.length > 0 ? ` \\\n    ${zipExcludes[0]} \\\n    ${zipExcludes.slice(1).join(' \\\n    ')}` : ''})`);
+        lines.push('fi');
+        const resolvedOverrideZipDest = resolveZipDest(folderName, job.destinationPath);
+        const destBase = getBasename(dest.path);
+        const isZipFileTarget = job.isOverride && resolvedOverrideZipDest.toLowerCase().endsWith('.zip');
+        const zipTargetExpr = job.isOverride
+          ? shellQuote(resolvedOverrideZipDest)
+          : destBase === folderName
+            ? `"$${dest.varName}/"`
+            : `"$${dest.varName}/${folderName}/"`;
+        if (!isZipFileTarget) {
+          lines.push(`mkdir -p ${zipTargetExpr}`);
+        }
+        lines.push(`rsync ${rsyncFlagsNoDelete} "$zip_file" ${zipTargetExpr}`);
+        continue;
+      }
+      const sourceArg = formatRsyncSourcePath(job.sourcePath, job.destinationPath);
       lines.push('');
-      lines.push(`source_dir=${shellQuote(job.sourcePath)}`);
+      lines.push(`source_dir=${shellQuote(sourceArg)}`);
       if (activeExcludes.length > 0) {
         lines.push(`rsync ${flags} \\`);
         for (const exc of activeExcludes) {

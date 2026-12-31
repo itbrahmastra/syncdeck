@@ -327,6 +327,7 @@ export default function App() {
             sourcePath: j.sourcePath,
             destinationLabel: j.destinationLabel,
             destinationPath: j.destinationPath,
+            zipBeforeSync: Boolean(j.zipBeforeSync),
           })),
           flags,
           excludes,
@@ -393,6 +394,7 @@ export default function App() {
                 speedBytesPerSec: payload.speedBytesPerSec ?? 0,
                 etaSeconds: payload.etaSeconds ?? null,
                 currentFile: payload.currentFile || prev[payload.jobId]?.currentFile || '',
+                statusText: payload.statusText ?? '',
                 filesCopied: payload.filesCopied ?? prev[payload.jobId]?.filesCopied ?? 0,
               },
             }));
@@ -405,6 +407,7 @@ export default function App() {
                 ...prev[payload.jobId],
                 status: 'running',
                 currentFile: payload.file,
+                statusText: '',
                 filesCopied: payload.filesCopied ?? prev[payload.jobId]?.filesCopied ?? 0,
               },
             }));
@@ -422,6 +425,7 @@ export default function App() {
                 percent: payload.status === 'completed' ? 100 : prev[payload.jobId]?.percent ?? 0,
                 speedBytesPerSec: 0,
                 etaSeconds: payload.status === 'completed' ? 0 : null,
+                statusText: '',
                 errorMessage: payload.errorMessage,
                 finishedAt: Date.now(),
               },
@@ -651,6 +655,13 @@ export default function App() {
     }));
   }, []);
 
+  const handleResetProgress = useCallback(() => {
+    if (isRunning) return;
+    setJobProgress({});
+    setSpeedSamples([]);
+    setRunElapsedSec(0);
+  }, [isRunning]);
+
   const canStart =
     mode === 'browser-direct'
       ? Boolean(browserPair.sourceHandle && browserPair.destHandle)
@@ -831,6 +842,7 @@ export default function App() {
                 setRsyncModalOpen(true);
                 void refreshEnvInfo();
               }}
+              onResetProgress={handleResetProgress}
               runElapsedSec={runElapsedSec}
             />
           )}
