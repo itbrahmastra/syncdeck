@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+release/
+server.js
+electron/resources/icon.icns
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.syncdeck/
+*.local.json
